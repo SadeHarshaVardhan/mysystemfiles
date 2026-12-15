@@ -58,13 +58,28 @@ def _env():
     return env
 
 
+_errors = {}                                    # last problem per capture tool, shown on /crowpanel/status
+
+
 def _grab_grim():
     if not shutil.which("grim"):
         return None
-    out = subprocess.run(["grim", "-t", "jpeg", "-q", "90", "-"], env=_env(), capture_output=True, timeout=5)
-    if out.returncode != 0 or not out.stdout:
-        return None
-    return cv2.imdecode(np.frombuffer(out.stdout, np.uint8), cv2.IMREAD_COLOR)
+    # ppm first: needs no jpeg/png support inside grim and is the fastest; png as a second try
+    for kind in ("ppm", "png"):
+        try:
+            out = subprocess.run(["grim", "-t", kind, "-"], env=_env(), capture_output=True, timeout=8)
+        except Exception as exc:
+            _errors["grim"] = "{}: {}".format(kind, exc)
+            continue
+        if out.returncode != 0 or not out.stdout:
+            _errors["grim"] = "{}: {}".format(kind, out.stderr.decode("utf-8", "ignore").strip()[:200] or "no output")
+            continue
+        frame = cv2.imdecode(np.frombuffer(out.stdout, np.uint8), cv2.IMREAD_COLOR)
+        if frame is not None:
+            _errors.pop("grim", None)
+            return frame
+        _errors["grim"] = "{}: could not read the picture".format(kind)
+    return None
 
 
 def _grab_scrot():
@@ -74,7 +89,11 @@ def _grab_scrot():
     res = subprocess.run(["scrot", "-o", "-q", "90", path], env=_env(), capture_output=True, timeout=5)
     if res.returncode != 0 or not os.path.exists(path):
         return None
-    return cv2.imread(path)
+    frame = cv2.imread(path)
+    if frame is not None and float(frame.std()) < 2.0:      # scrot on a Wayland desktop gives a flat blank picture
+        _errors["scrot"] = "blank picture (this desktop is Wayland, use grim)"
+        return None
+    return frame
 
 
 def _grab_mss():
@@ -267,6 +286,7 @@ def status():
     return jsonify(
         capture_method=_grab_method["name"],
         screen_size=[_screen["w"], _screen["h"]],
+        errors=_errors,
         grim=bool(shutil.which("grim")), scrot=bool(shutil.which("scrot")), mss=_has_mss(), platform=sys.platform,
         ydotool=bool(shutil.which("ydotool")), xdotool=bool(shutil.which("xdotool")),
     )
