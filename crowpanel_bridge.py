@@ -15,6 +15,7 @@ Works on the Raspberry Pi and on a Windows laptop.
 import glob
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -145,6 +146,64 @@ def panel_to_screen(px, py):
     return int(fx * (_screen["w"] - 1)), int(fy * (_screen["h"] - 1))
 
 
+_uinput = {"fd": None, "failed": False}
+_UABS_MAX = 65535
+
+
+def _uinput_open():
+    """Make a virtual mouse (absolute position + buttons) through /dev/uinput. No apt package needed.
+    Needs permission once per boot:  sudo chmod 666 /dev/uinput"""
+    if _uinput["fd"] is not None:
+        return _uinput["fd"]
+    if _uinput["failed"]:
+        return None
+    import fcntl
+    try:
+        fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(fd, 0x40045564, 1)            # UI_SET_EVBIT EV_KEY
+        fcntl.ioctl(fd, 0x40045564, 3)            # UI_SET_EVBIT EV_ABS
+        fcntl.ioctl(fd, 0x40045565, 0x110)        # UI_SET_KEYBIT BTN_LEFT
+        fcntl.ioctl(fd, 0x40045565, 0x111)        # UI_SET_KEYBIT BTN_RIGHT
+        fcntl.ioctl(fd, 0x40045567, 0)            # UI_SET_ABSBIT ABS_X
+        fcntl.ioctl(fd, 0x40045567, 1)            # UI_SET_ABSBIT ABS_Y
+        absmax = [0] * 64
+        absmax[0] = absmax[1] = _UABS_MAX
+        dev = struct.pack("80sHHHHi", b"aura-crowpanel-mouse", 0x03, 0x1234, 0x5678, 1, 0)
+        dev += struct.pack("64i", *absmax) + struct.pack("64i", *([0] * 64)) * 3   # absmax, absmin, absfuzz, absflat
+        os.write(fd, dev)
+        fcntl.ioctl(fd, 0x5501)                   # UI_DEV_CREATE
+        time.sleep(0.5)                           # let the desktop notice the new mouse
+        _uinput["fd"] = fd
+        return fd
+    except Exception:
+        _uinput["failed"] = True
+        return None
+
+
+def _uinput_event(fd, etype, code, value):
+    sec, usec = divmod(int(time.time() * 1000000), 1000000)
+    os.write(fd, struct.pack("llHHi", sec, usec, etype, code, value))
+
+
+def _click_uinput(x, y, right=False):
+    fd = _uinput_open()
+    if fd is None or not _screen["w"]:
+        return None
+    ax = int(x * _UABS_MAX / max(1, _screen["w"] - 1))
+    ay = int(y * _UABS_MAX / max(1, _screen["h"] - 1))
+    button = 0x111 if right else 0x110
+    _uinput_event(fd, 3, 0, ax)                   # ABS_X
+    _uinput_event(fd, 3, 1, ay)                   # ABS_Y
+    _uinput_event(fd, 0, 0, 0)                    # sync
+    time.sleep(0.03)
+    _uinput_event(fd, 1, button, 1)               # press
+    _uinput_event(fd, 0, 0, 0)
+    time.sleep(0.03)
+    _uinput_event(fd, 1, button, 0)               # release
+    _uinput_event(fd, 0, 0, 0)
+    return "uinput"
+
+
 def _click(x, y, right=False):
     """Move the mouse and click. Returns the tool name used, or None."""
     if IS_WINDOWS:
@@ -161,6 +220,10 @@ def _click(x, y, right=False):
         subprocess.run(["ydotool", "mousemove", "-a", "-x", str(x), "-y", str(y)], env=env, timeout=3)
         subprocess.run(["ydotool", "click", button], env=env, timeout=3)
         return "ydotool"
+    if wayland:
+        tool = _click_uinput(x, y, right)            # no ydotool: click through /dev/uinput
+        if tool:
+            return tool
     if shutil.which("xdotool"):
         subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "3" if right else "1"],
                        env=env, timeout=3)
@@ -187,7 +250,7 @@ def touch():
         return jsonify(ok=False, error="outside the screen"), 200
     tool = _click(point[0], point[1], right=request.args.get("b") == "right")
     if tool is None:
-        return jsonify(ok=False, error="install ydotool (Wayland) or xdotool (X11)"), 500
+        return jsonify(ok=False, error="Wayland click: run  sudo chmod 666 /dev/uinput  (or install ydotool). X11: install xdotool"), 500
     return jsonify(ok=True, x=point[0], y=point[1], tool=tool)
 
 
