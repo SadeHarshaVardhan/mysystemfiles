@@ -6,15 +6,17 @@ Routes (added to the Aura Flask app):
   /touch?x=400&y=240&b=right  right click
   /crowpanel/status           quick check page (shows which tools were found)
 
-Tools used on the Pi (install once):
-  sudo apt install -y grim scrot xdotool ydotool
-  Pi OS default desktop (Wayland) -> grim + ydotool.  Older X11 desktop -> scrot + xdotool.
+Works on the Raspberry Pi and on a Windows laptop.
+  Pi (install once):  sudo apt install -y grim scrot xdotool ydotool
+    Pi OS default desktop (Wayland) -> grim + ydotool.  Older X11 desktop -> scrot + xdotool.
+  Windows (install once):  pip install mss      (clicks use built-in Windows calls)
 """
 
 import glob
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -23,6 +25,14 @@ import numpy as np
 from flask import Blueprint, Response, jsonify, request
 
 crowpanel = Blueprint("crowpanel", __name__)
+
+IS_WINDOWS = sys.platform.startswith("win")
+if IS_WINDOWS:
+    import ctypes
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()      # screen picture and mouse use the same real pixels
+    except Exception:
+        pass
 
 PANEL_W, PANEL_H = 800, 480
 JPEG_QUALITY = int(os.getenv("AURA_CROWPANEL_QUALITY", "45"))
@@ -36,6 +46,8 @@ _grab_method = {"name": None}
 
 def _env():
     env = dict(os.environ)
+    if IS_WINDOWS:
+        return env
     env.setdefault("DISPLAY", ":0")
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     if "WAYLAND_DISPLAY" not in env:
@@ -64,9 +76,19 @@ def _grab_scrot():
     return cv2.imread(path)
 
 
+def _grab_mss():
+    try:
+        import mss
+    except ImportError:
+        return None
+    with mss.mss() as grabber:                         # main monitor
+        shot = np.array(grabber.grab(grabber.monitors[1]))
+    return cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
+
+
 def _grab_screen():
-    methods = {"grim": _grab_grim, "scrot": _grab_scrot}
-    order = [_grab_method["name"]] if _grab_method["name"] else ["grim", "scrot"]
+    methods = {"grim": _grab_grim, "scrot": _grab_scrot, "mss": _grab_mss}
+    order = [_grab_method["name"]] if _grab_method["name"] else ["grim", "scrot", "mss"]
     for name in order:
         try:
             frame = methods[name]()
@@ -125,6 +147,13 @@ def panel_to_screen(px, py):
 
 def _click(x, y, right=False):
     """Move the mouse and click. Returns the tool name used, or None."""
+    if IS_WINDOWS:
+        user32 = ctypes.windll.user32
+        down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)   # right / left button
+        user32.SetCursorPos(int(x), int(y))
+        user32.mouse_event(down, 0, 0, 0, 0)
+        user32.mouse_event(up, 0, 0, 0, 0)
+        return "windows"
     env = _env()
     wayland = _grab_method["name"] == "grim"
     if wayland and shutil.which("ydotool"):
@@ -143,7 +172,7 @@ def _click(x, y, right=False):
 def screen_jpg():
     data = current_jpeg()
     if data is None:
-        return Response("screen capture failed - install grim (Wayland) or scrot (X11)", status=503)
+        return Response("screen capture failed - install grim (Pi Wayland), scrot (Pi X11) or pip install mss (Windows)", status=503)
     return Response(data, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
@@ -162,11 +191,19 @@ def touch():
     return jsonify(ok=True, x=point[0], y=point[1], tool=tool)
 
 
+def _has_mss():
+    try:
+        import mss  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 @crowpanel.route("/crowpanel/status")
 def status():
     return jsonify(
         capture_method=_grab_method["name"],
         screen_size=[_screen["w"], _screen["h"]],
-        grim=bool(shutil.which("grim")), scrot=bool(shutil.which("scrot")),
+        grim=bool(shutil.which("grim")), scrot=bool(shutil.which("scrot")), mss=_has_mss(), platform=sys.platform,
         ydotool=bool(shutil.which("ydotool")), xdotool=bool(shutil.which("xdotool")),
     )
