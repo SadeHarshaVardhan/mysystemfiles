@@ -59,6 +59,7 @@ def _env():
 
 
 _errors = {}                                    # last problem per capture tool, shown on /crowpanel/status
+_grim_scale = {"v": 1.0}                        # grim -s factor; set below 1 on very big screens (4K) so frames stay fast
 
 
 def _grab_grim():
@@ -66,8 +67,12 @@ def _grab_grim():
         return None
     # ppm first: needs no jpeg/png support inside grim and is the fastest; png as a second try
     for kind in ("ppm", "png"):
+        cmd = ["grim"]
+        if _grim_scale["v"] < 1.0:
+            cmd += ["-s", "{:.4f}".format(_grim_scale["v"])]
+        cmd += ["-t", kind, "-"]
         try:
-            out = subprocess.run(["grim", "-t", kind, "-"], env=_env(), capture_output=True, timeout=8)
+            out = subprocess.run(cmd, env=_env(), capture_output=True, timeout=8)
         except Exception as exc:
             _errors["grim"] = "{}: {}".format(kind, exc)
             continue
@@ -77,6 +82,8 @@ def _grab_grim():
         frame = cv2.imdecode(np.frombuffer(out.stdout, np.uint8), cv2.IMREAD_COLOR)
         if frame is not None:
             _errors.pop("grim", None)
+            if frame.shape[1] > 2000 and _grim_scale["v"] == 1.0:
+                _grim_scale["v"] = 1600.0 / frame.shape[1]    # 3840 wide -> 1600 wide from the next frame on
             return frame
         _errors["grim"] = "{}: could not read the picture".format(kind)
     return None
@@ -286,7 +293,7 @@ def status():
     return jsonify(
         capture_method=_grab_method["name"],
         screen_size=[_screen["w"], _screen["h"]],
-        errors=_errors,
+        errors=_errors, grim_scale=_grim_scale["v"],
         grim=bool(shutil.which("grim")), scrot=bool(shutil.which("scrot")), mss=_has_mss(), platform=sys.platform,
         ydotool=bool(shutil.which("ydotool")), xdotool=bool(shutil.which("xdotool")),
     )
